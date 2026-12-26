@@ -1422,14 +1422,17 @@ class VimarDoorbell(Camera):
         effective = self._effective_video_target(session_info.get("v_target"))
         if self._transcoder_fits(tc, effective, allow_upscale=True):
             return
-        if self._transcoder_lock.locked():
-            # A transcoder start/replacement is already in flight; coalesce this
-            # TMMBR into a short deferred check instead of queuing a competing
-            # reconfigure or prematurely stamping _last_reconfigure_at.
-            self._schedule_reconfigure(0.25, reason=f"TMMBR {capped}k (in-flight)")
-            return
         now = time.monotonic()
         wait = RECONFIGURE_MIN_INTERVAL - (now - self._last_reconfigure_at)
+        if self._transcoder_lock.locked():
+            # A transcoder start/replacement is already in flight; coalesce this
+            # TMMBR into a deferred check instead of queuing a competing
+            # reconfigure or prematurely stamping _last_reconfigure_at, still
+            # honoring RECONFIGURE_MIN_INTERVAL so a stale pre-upgrade TMMBR
+            # arriving during reconfigure_stream cannot thrash back down 250 ms
+            # later.
+            self._schedule_reconfigure(max(0.25, wait), reason=f"TMMBR {capped}k (in-flight)")
+            return
         if wait > 0:
             # Inside the rate-limit interval: coalesce into one delayed
             # reconciliation instead of dropping the final requested bitrate.
@@ -2572,6 +2575,7 @@ class VimarDoorbell(Camera):
             _LOGGER.info("HomeKit: stream reconfigure for %s (%s)",
                          session_info.get("address"), _format_stream_config(stream_config))
             if self._smooth and not session_info.get("stopping") and not session_info.get("held"):
+                self._cancel_pending_reconfigure()
                 self._last_reconfigure_at = time.monotonic()
                 bounds_changed = any(k in target for k in ("max_width", "max_height", "max_fps"))
                 await self._reconfigure_transcoder(

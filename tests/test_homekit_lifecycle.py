@@ -4584,3 +4584,68 @@ def test_the_spare_encoder_stays_while_a_view_is_opening(transcoding, acc, monke
         assert spare.stopped
 
     asyncio.run(scenario())
+
+
+def test_stale_tmmbr_during_reconfigure_stream_honors_cooldown(transcoding, acc, monkeypatch):
+    """A pre-upgrade TMMBR (e.g. 228k) arriving while reconfigure_stream(299k)
+    holds _transcoder_lock must wait for RECONFIGURE_MIN_INTERVAL rather than
+    downgrading back to 228k 250 ms later, and reconfigure_stream cancels any
+    older pending deferred TMMBR task."""
+    a, _procs, gate = acc
+    info = session()
+    a.sessions = {"s1": info}
+    scheduled_delays: list[float] = []
+    orig_schedule = a._schedule_reconfigure
+
+    def spy_schedule(delay: float, *, reason: str) -> None:
+        scheduled_delays.append(delay)
+        orig_schedule(delay, reason=reason)
+
+    monkeypatch.setattr(a, "_schedule_reconfigure", spy_schedule)
+    monkeypatch.setattr(hk, "RECONFIGURE_MIN_INTERVAL", 3.0)
+
+    async def scenario():
+        gate["open"] = asyncio.Event()
+        gate["open"].set()
+        assert await a.start_stream(info, {
+            "width": 640, "height": 360, "fps": 30, "v_max_bitrate": 132,
+        })
+        assert a._transcoder.max_bitrate == 132
+
+        # Pretend an older deferred TMMBR task is already queued; reconfigure_stream
+        # must cancel it before starting the new 299k encoder.
+        old_pending = a._spawn(asyncio.sleep(10.0))
+        a._tmmbr_pending = old_pending
+
+        # Block inside _ensure_transcoder so _transcoder_lock is held when the
+        # Home Hub's stale 228k TMMBR arrives mid-upgrade.
+        FakeTranscoder.gate = asyncio.Event()
+        reconf = asyncio.create_task(a.reconfigure_stream(info, {
+            "width": 1280, "height": 720, "fps": 30, "v_max_bitrate": 299,
+        }))
+        while not a._transcoder_lock.locked():
+            await asyncio.sleep(0.005)
+        assert old_pending.cancelled() or old_pending.done()
+
+        # Stale 228k TMMBR arrives 14 ms after reconfigure_stream(299k) started.
+        a._on_tmmbr(info, 228)
+        assert len(scheduled_delays) == 1
+        assert scheduled_delays[0] > 2.5, (
+            f"expected cooldown ~3.0 s, got {scheduled_delays[0]:.3f} s"
+        )
+
+        # Finish the 299k encoder upgrade: it stays at 299k (no 250 ms downgrade).
+        FakeTranscoder.gate.set()
+        assert await reconf is True
+        tc_299 = a._transcoder
+        assert tc_299.max_bitrate == 299
+
+        # Home Hub then ramps TMMBR to 299k: cancels nothing needed and stays on tc_299.
+        a._on_tmmbr(info, 299)
+        assert a._transcoder is tc_299
+        a._cancel_pending_reconfigure()
+        await a.stop_stream(info)
+        await a._stop_transcoder()
+
+    asyncio.run(scenario())
+
