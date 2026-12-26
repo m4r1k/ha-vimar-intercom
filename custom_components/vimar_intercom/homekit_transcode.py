@@ -446,6 +446,13 @@ class Transcoder:
         # or stops matching, so compare views with that in mind.
         self._in_first_ts: int | None = None
         self._in_at: OrderedDict[int, float] = OrderedDict()
+        # Maps each ffmpeg output label (rel_label) to the input frame's true
+        # capture timestamp relative to _in_first_ts. Because early AUD flush
+        # makes ffmpeg stamp frame N+1 with frame N's closing timestamp, any
+        # panel pause (such as a 40517's ~500 ms 720x576 -> 320x240 switch)
+        # would otherwise emit frame N+1 ~500 ms in the past, spiking Home Hub
+        # RTCP jitter and triggering FIR requests.
+        self._in_true: OrderedDict[int, int] = OrderedDict()
         self._record_delay = True
         # The newest frame being fed (see _close_frame): its RTP timestamp, the
         # one ffmpeg will give it, whether an AUD closed it, whether it has to
@@ -471,6 +478,8 @@ class Transcoder:
         self._clock_base_ts: int | None = None
         self._clock_base_at: float | None = None
         self._out_first_ts: int | None = None
+        self._last_raw_out_ts: int | None = None
+        self._last_remapped_ts: int | None = None
         self.frame_delays: list[float] = []
         # The latest decoded picture, as JPEG (SNAPSHOT_FPS).
         self.last_jpeg: bytes | None = None
@@ -919,8 +928,12 @@ class Transcoder:
         if self._record_delay and ts == self._frame_ts and self._fed_label is not None:
             self._in_at[self._fed_label] = time.monotonic()   # the frame's last packet so far
             self._in_at.move_to_end(self._fed_label)
+            true_rel = (ts - self._in_first_ts) & 0xFFFFFFFF
+            self._in_true[self._fed_label] = true_rel
+            self._in_true.move_to_end(self._fed_label)
             while len(self._in_at) > FRAME_DELAY_KEEP:
-                self._in_at.popitem(last=False)
+                old_label, _ = self._in_at.popitem(last=False)
+                self._in_true.pop(old_label, None)
 
     def _send(self, packet: bytes) -> None:
         fed_ts = None
@@ -1050,18 +1063,22 @@ class Transcoder:
         elif addr != self._enc_sender:
             return
         self.stats["out"] += 1
+        raw_ts = struct.unpack_from("!I", data, 4)[0]
+        if self._out_first_ts is None:
+            self._out_first_ts = raw_ts
+            if self._first_idr_label in self._in_at:
+                self._in_skip = self._first_idr_label
+                if trace.ON:
+                    trace.event(self._trace_name, "first_frame_fed", self._trace_ref,
+                                at=self._in_at[self._first_idr_label])
+        rel = ((raw_ts - self._out_first_ts) + self._in_skip) & 0xFFFFFFFF
+        remapped_ts = self._remap_out_ts(raw_ts, rel)
+        if remapped_ts != raw_ts:
+            data = data[:4] + struct.pack("!I", remapped_ts) + data[8:]
         if trace.ON:
             trace.rtp(self._trace_name, "encoded", data, 90000, self._trace_ref, video=True)
         if data[1] & 0x80:                        # the last packet of an output frame
-            ts = struct.unpack_from("!I", data, 4)[0]
-            if self._out_first_ts is None:
-                self._out_first_ts = ts
-                if self._first_idr_label in self._in_at:
-                    self._in_skip = self._first_idr_label
-                    if trace.ON:
-                        trace.event(self._trace_name, "first_frame_fed", self._trace_ref,
-                                    at=self._in_at[self._first_idr_label])
-            fed = self._fed_at(((ts - self._out_first_ts) + self._in_skip) & 0xFFFFFFFF)
+            fed = self._fed_at(rel)
             if fed is not None and len(self.frame_delays) < FRAME_DELAY_SAMPLES:
                 self.frame_delays.append(time.monotonic() - fed)
         had_keyframe = self.gop.has_keyframe
@@ -1140,10 +1157,8 @@ class Transcoder:
         _LOGGER.info("Transcoding stopped: %d panel packets in, %d transcoded packets out%s",
                      self.stats["in"], self.stats["out"], self.delay_summary())
 
-    def _fed_at(self, rel: int) -> float | None:
-        """When the input frame that comes out with timestamp `rel` was fed,
-        the nearest within half a frame (_in_at is keyed by output timestamp,
-        see _close_frame).
+    def _match_label(self, rel: int) -> int | None:
+        """Find the nearest recorded input label within half a frame of ``rel``.
 
         Derives the frame tick spacing from observed input timestamps instead of
         assuming 15 fps (6000 ticks), so 25 fps rings (3600 ticks) do not match
@@ -1161,7 +1176,36 @@ class Transcoder:
         near = [r for r in rels[max(0, i - 1):i + 1] if abs(r - rel) <= tol]
         if not near:
             return None
-        return self._in_at[min(near, key=lambda r: abs(r - rel))]
+        return min(near, key=lambda r: abs(r - rel))
+
+    def _remap_out_ts(self, raw_ts: int, rel: int) -> int:
+        """Restore the input frame's true capture RTP timestamp after early AUD
+        flush caused ffmpeg to stamp frame N+1 with frame N's closing timestamp."""
+        if self._last_raw_out_ts is not None and raw_ts == self._last_raw_out_ts:
+            return self._last_remapped_ts
+        matched = self._match_label(rel)
+        if matched is not None:
+            shift = _signed32(self._in_true[matched] - matched)
+            new_ts = (raw_ts + shift) & 0xFFFFFFFF
+        else:
+            new_ts = raw_ts
+        if (
+            self._last_remapped_ts is not None
+            and self._last_raw_out_ts is not None
+            and _signed32(raw_ts - self._last_raw_out_ts) > 0
+            and _signed32(new_ts - self._last_remapped_ts) <= 0
+        ):
+            new_ts = (self._last_remapped_ts + _signed32(raw_ts - self._last_raw_out_ts)) & 0xFFFFFFFF
+        self._last_raw_out_ts = raw_ts
+        self._last_remapped_ts = new_ts
+        return new_ts
+
+    def _fed_at(self, rel: int) -> float | None:
+        """When the input frame that comes out with timestamp `rel` was fed,
+        the nearest within half a frame (_in_at is keyed by output timestamp,
+        see _close_frame)."""
+        matched = self._match_label(rel)
+        return None if matched is None else self._in_at[matched]
 
     def delay_summary(self) -> str:
         """", frame delay median 68 ms (p90 75 ms, 120 frames)", or "" with none."""
