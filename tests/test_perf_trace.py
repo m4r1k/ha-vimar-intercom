@@ -724,6 +724,90 @@ class TestReport:
         assert report.main([str(tmp_path / "empty")]) == 1
         assert report.main([str(tmp_path / "nothing")]) == 2
 
+    def test_handed_over_view_is_reported_and_ignores_post_hold_stats(self, tmp_path, capsys):
+        c = Call(tmp_path)
+        # Call 1: away view, held on panel BYE, with a stale post-hold audio _stats
+        # flush (as older traces emitted) that must not taint Call 1's hearing verdict.
+        c.add(0, "call.incoming", call=1)
+        c.add(100, "homekit.start", view=4, call=1, width=640, height=360, fps=30, kbps=132, ptime_ms=60)
+        c.add(120, "video.to_phone_first", view=4, call=1)
+        c.add(250, "audio.to_phone_first", view=4, call=1)
+        c.add(2000, "audio.to_phone_stats", view=4, call=1, **GOOD_AUDIO | {"ptime_ms": 60, "short_ms": 0})
+        c.add(3000, "homekit.view_held", view=4, call=1)
+        c.add(3500, "audio.to_phone_stats", view=4, call=1, **GOOD_AUDIO | {"ptime_ms": 60, "short_ms": 180})
+        c.add(3000, "rtp.panel_audio_total", call=1, **GOOD_AUDIO)
+        c.add(3000, "rtp.panel_video_total", call=1, **GOOD_VIDEO)
+        c.add(3000, "video.to_phone_total", view=4, call=1, **GOOD_VIDEO)
+
+        # Call 2: visitor rings again and view 4 is handed over (no new homekit.start).
+        c.add(4500, "call.incoming", call=2)
+        c.add(4510, "homekit.view_handed_over", view=4, call=2)
+        c.add(4512, "audio.tap_attached", view=4, call=2)
+        c.add(4570, "audio.to_phone_first", view=4, call=2)
+        c.add(5500, "rtp.panel_video_first", call=2)
+        c.add(5550, "video.switch_source", view=4, call=2)
+        c.add(5555, "video.to_phone_first", view=4, call=2)
+        c.add(9500, "rtp.panel_video_total", call=2, **GOOD_VIDEO)
+        c.add(9500, "video.to_phone_total", view=4, call=2, **GOOD_VIDEO)
+        c.add(9500, "rtp.panel_audio_total", call=2, **GOOD_AUDIO)
+        c.add(9500, "audio.to_phone_total", view=4, call=2, **GOOD_AUDIO | {"ptime_ms": 60})
+        c.add(9500, "audio.encode_total", view=4, call=2, ms_p50=25, ms_p95=40)
+        c.add(9500, "rtp.panel_sound_total", call=2, **LEVEL)
+        c.add(9500, "encoder_1.stop", call=2, frame_delay_ms_p50=2, packets_out=150, cpu_ms=100)
+
+        # Call 3: handed-over view whose original homekit.start is not in the file.
+        c.add(12000, "call.incoming", call=3)
+        c.add(12010, "homekit.view_handed_over", view=9, call=3)
+        c.add(12050, "video.to_phone_first", view=9, call=3)
+        c.add(14000, "video.to_phone_total", view=9, call=3, **GOOD_VIDEO)
+
+        out = c.report(capsys, "--no-timeline")
+        assert "view 4: away (home hub), handed over, 640x360@30, 132 kbit/s, 60 ms packets" in out
+        assert "view 9: handed over" in out
+        assert "first picture on the phone (view 4): 1045 ms" in out
+        assert "first street sound on the phone (view 4): 60 ms" in out
+        lines = {x.split()[0]: x for x in out.splitlines() if x[:4].strip().isdigit()}
+        assert lines["1"].replace("not tested", "untested").split()[-3:] == ["good", "good", "untested"]
+        assert "away" in lines["2"] and lines["2"].replace("not tested", "untested").split()[-3:] == [
+            "good", "good", "untested",
+        ]
+        assert "handed" in lines["3"]
+
+    def test_panel_freeze_is_separated_from_added_freeze(self, view, capsys):
+        """A short answered ring (3 s view) carrying one unavoidable 500 ms
+        40517 resolution-switch pause must not grade POOR when our stack added
+        only 5 ms on top of the panel's pause over a 12 s ring+call."""
+        view.add(9000, "rtp.panel_video_total", **GOOD_VIDEO | {
+            "elapsed_ms": 12000, "freezes": 1, "freeze_ms": 500, "interval_ms_max": 500,
+        })
+        view.add(9000, "video.to_phone_total", 1, **GOOD_VIDEO | {
+            "elapsed_ms": 3000, "freezes": 1, "freeze_ms": 505, "interval_ms_max": 505,
+        })
+        view.add(9000, "rtp.panel_audio_total", **GOOD_AUDIO)
+        view.add(9000, "audio.to_phone_total", 1, **GOOD_AUDIO)
+        out = view.report(capsys, "--no-timeline")
+        assert row(out)[0] == "fair"
+        assert "picture standing still (added here):" in out
+        assert "added 5 ms on top of 500 ms from panel/cloud" in out
+        assert "picture standing still (panel, cloud):" in out
+
+
+def test_paused_ref_drops_hold_period_noise(on):
+    """Events and media metrics tagged with trace.PAUSED (held view between two
+    rings) are dropped cleanly without polluting the ended call or call 0."""
+    trace.event("audio", "noise", trace.PAUSED, x=1)
+    trace.once("talk", "first_sound", trace.PAUSED)
+    trace.sample("talk", "decode_ms", 5.0, trace.PAUSED)
+    trace.count("talk", "pauses_skipped", 1, trace.PAUSED)
+    trace.rtp("audio", "to_phone", packet(1, 0), 48000, trace.PAUSED)
+    trace.pacer("rtp", "voice_pacer", 320, trace.PAUSED)
+    trace.path("audio", "encode", 160, trace.PAUSED)
+    trace.level("talk", "voice", tone(), trace.PAUSED)
+    trace.end(trace.PAUSED, "audio")
+    trace.echo(trace.PAUSED, "rtp", "voice_sent", "panel_sound")
+    assert trace.PAUSED not in trace._metrics
+    assert names(written(on)) == ["trace.start"]
+
 
 def test_sound_sent_before_the_encoder_listens_does_not_count(on, monkeypatch):
     """ffmpeg never got it: counted, every delay after it was too long by the

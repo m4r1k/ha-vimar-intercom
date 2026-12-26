@@ -60,6 +60,7 @@ ON = False
 
 Ref = tuple[int, int]          # (call_seq, session_id)
 NO_CALL: Ref = (0, 0)          # events of no call: REGISTER, the Home tile's photo
+PAUSED: Ref = (-1, 0)          # view held between two rings: drop hold-period noise
 
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
 _SIP_METHODS = frozenset({"invite", "ack", "bye", "cancel", "options", "info", "message",
@@ -227,7 +228,7 @@ def _format(item: tuple) -> str:
 
 def _put(layer: str, name: str, ref: Ref | None, at: float | None, meta) -> None:
     writer = _writer
-    if writer is None:
+    if writer is None or ref == PAUSED:
         return
     if len(writer.queue) >= QUEUE_MAX:
         writer.dropped += 1
@@ -640,7 +641,9 @@ class PathDelay:
 
 
 def metric(kind, layer: str, name: str, ref: Ref | None, *args, **kw):
-    """The metric of this name, created the first time."""
+    """The metric of this name, created the first time (None while PAUSED)."""
+    if ref == PAUSED:
+        return None
     ref = ref or (_seq, 0)
     mine = _metrics.get(ref)
     if mine is None:
@@ -657,6 +660,8 @@ def metric(kind, layer: str, name: str, ref: Ref | None, *args, **kw):
 def once(layer: str, name: str, ref: Ref | None = None, **meta) -> None:
     """Note an event the first time it happens in this call (or view)."""
     seen = metric(_Once, layer, name, ref)
+    if seen is None:
+        return
     seen.total += 1
     if seen.total == 1:
         event(layer, name, ref, **meta)
@@ -664,18 +669,24 @@ def once(layer: str, name: str, ref: Ref | None = None, **meta) -> None:
 
 @safe
 def sample(layer: str, name: str, value: float, ref: Ref | None = None) -> None:
-    metric(Series, layer, name, ref).add(value)
+    series = metric(Series, layer, name, ref)
+    if series is not None:
+        series.add(value)
 
 
 @safe
 def count(layer: str, name: str, n: int = 1, ref: Ref | None = None) -> None:
-    metric(Count, layer, name, ref).total += n
+    counter = metric(Count, layer, name, ref)
+    if counter is not None:
+        counter.total += n
 
 
 @safe
 def rtp(layer: str, name: str, packet: bytes, clock: int, ref: Ref | None = None, **kw) -> None:
     """A packet of a media leg: "<name>_first", then "<name>_stats" as it goes on."""
     stats = metric(RtpStats, layer, name, ref, clock, **kw)
+    if stats is None:
+        return
     if not stats.packets:
         event(layer, f"{name}_first", ref, bytes=len(packet))
     bursts = stats.bursts
@@ -687,19 +698,24 @@ def rtp(layer: str, name: str, packet: bytes, clock: int, ref: Ref | None = None
 
 @safe
 def pacer(layer: str, name: str, queued: int, ref: Ref | None = None) -> None:
-    metric(Pacer, layer, name, ref).tick(queued)
+    found = metric(Pacer, layer, name, ref)
+    if found is not None:
+        found.tick(queued)
 
 
 @safe
 def path(layer: str, name: str, ts: int, ref: Ref | None = None, *, out: bool = False) -> None:
     """Sound going into its encoder (8 kHz clock), or coming out (48 kHz)."""
     found = metric(PathDelay, layer, name, ref, 8000, 48000)
-    found.out(ts) if out else found.fed(ts)
+    if found is not None:
+        found.out(ts) if out else found.fed(ts)
 
 
 @safe
 def level(layer: str, name: str, pcm: bytes, ref: Ref | None = None) -> None:
-    metric(Level, layer, name, ref).add(pcm)
+    found = metric(Level, layer, name, ref)
+    if found is not None:
+        found.add(pcm)
 
 
 @safe

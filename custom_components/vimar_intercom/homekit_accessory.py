@@ -483,7 +483,14 @@ class VimarDoorbell(Camera):
             info["tap"].pause()
             info["bridge"].clear_pre_answer()
             if trace.ON:
-                trace.event("homekit", "view_held", trace.session_ref(info))
+                ref = trace.session_ref(info)
+                trace.event("homekit", "view_held", ref)
+                # Finalize this call's per-view totals now and pause media
+                # tracing while held so hold-period silence fill never bleeds
+                # into the ended call as missing audio.
+                for layer in ("video", "audio", "talk"):
+                    trace.end(ref, layer)
+                info["video"].trace_ref = info["tap"].trace_ref = info["bridge"].trace_ref = trace.PAUSED
         if self._held():
             self._held_panel = self._ring_panel
             self._held_timer = asyncio.get_running_loop().call_later(RERING_GRACE, self._release_held)
@@ -2450,8 +2457,12 @@ class VimarDoorbell(Camera):
             self._detach_session_media(session_info)
             started = time.monotonic()
             if trace.ON:
-                trace.event("homekit", "close", trace.session_ref(session_info),
+                ref = trace.session_ref(session_info)
+                trace.event("homekit", "close", ref,
                             audio_cpu_ms=trace.cpu_ms(session_info.get("proc")))
+                for part in (session_info.get("video"), session_info.get("tap"), session_info.get("bridge")):
+                    if getattr(part, "trace_ref", None) == trace.PAUSED:
+                        part.trace_ref = ref
             try:
                 # fast: these only write RTP, and our BYE to the panel comes after.
                 await stop_ffmpeg(session_info.get("proc"), fast=True)

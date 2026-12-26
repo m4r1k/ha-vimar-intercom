@@ -4649,3 +4649,47 @@ def test_stale_tmmbr_during_reconfigure_stream_honors_cooldown(transcoding, acc,
 
     asyncio.run(scenario())
 
+
+def test_hold_views_finalizes_trace_totals_and_pauses_hold_media(transcoding, acc, monkeypatch, tmp_path):
+    """Holding a view between double-press rings finalizes that call's media
+    totals and sets trace_ref to trace.PAUSED so hold silence never taints the
+    ended call; closing a held view restores trace_ref for final stop events."""
+    a, _procs, gate = acc
+    toggle = tmp_path / ".vimar_trace_enabled"
+    out = tmp_path / "trace.jsonl"
+    toggle.write_text("")
+    hk.trace.configure(str(toggle), str(out))
+    hk.trace.refresh()
+    try:
+        async def scenario():
+            s = Street(a, gate, monkeypatch)
+            monkeypatch.setattr(hk, "RERING_GRACE", 30.0)
+            s.ring()
+            info = await s.open()
+            ref = hk.trace.session_ref(info)
+            # Record one audio metric under this view before the panel hangs up.
+            hk.trace.count("audio", "sent_probe", 1, ref)
+            s.panel_hangs_up()
+            assert info["held"] is True
+            assert info["video"].trace_ref == hk.trace.PAUSED
+            assert info["tap"].trace_ref == hk.trace.PAUSED
+            assert info["bridge"].trace_ref == hk.trace.PAUSED
+            # Closing while held restores trace_ref so stop events stay on the call.
+            await a.stop_stream(info)
+            await _drain_tasks(a)
+            await a._stop_transcoder()
+
+        asyncio.run(scenario())
+    finally:
+        writer = hk.trace._writer
+        hk.trace.close()
+        if writer is not None:
+            writer.join(5)
+        hk.trace.configure(None)
+        hk.trace._metrics.clear()
+    import json as _json
+    lines = [_json.loads(line) for line in out.read_text().splitlines() if line.strip()]
+    events = [(e["call_seq"], e["layer"], e["event"]) for e in lines]
+    assert any(layer == "homekit" and ev == "view_held" for _, layer, ev in events)
+    assert any(layer == "audio" and ev == "sent_probe_total" for _, layer, ev in events)
+    assert all(call_seq >= 0 for call_seq, _, _ in events)

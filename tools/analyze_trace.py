@@ -37,10 +37,10 @@ WAITED_FOR = [(re.compile(p), who) for p, who in (
 # The ways through a call. The gaps between the stages of a way add up to its total.
 SIP_OUT = r"sip\.(tx_invite|rx_\d+_invite|tx_ack)"
 PATHS = [
-    ("first picture on the phone", r"homekit\.start", r"video\.to_phone_first",
+    ("first picture on the phone", r"homekit\.(start|view_handed_over)", r"video\.to_phone_first",
      SIP_OUT + r"|hub\.(stream_opened|waited_\w+|settle)|rtp\.(media_ready|panel_video_first|first_idr)"
-     r"|encoder_\d+\.(ready|begin|first_frame_fed|first_keyframe)|video\.begin"),
-    ("first street sound on the phone", r"homekit\.start", r"audio\.to_phone_first",
+     r"|encoder_\d+\.(ready|begin|first_frame_fed|first_keyframe)|video\.(begin|switch_source)"),
+    ("first street sound on the phone", r"homekit\.(start|view_handed_over)", r"audio\.to_phone_first",
      SIP_OUT + r"|hub\.(stream_opened|waited_\w+|settle)|rtp\.(media_ready|panel_audio_first)"
      r"|audio\.(tap_created|tap_attached|encoder_listens)"),
     ("ring to its photo", r"call\.incoming", r"encoder_\d+\.first_jpeg|grabber\.jpeg",
@@ -114,10 +114,16 @@ def ways(events: list[Event]) -> list[tuple[str, int, list[Event]]]:
 # ─── quality ─────────────────────────────────────────────────────────────────
 
 def last(events: list[Event], name: str) -> dict[str, float]:
-    """The totals of a metric, or its latest interim report when the call was cut."""
+    """The totals of a metric, or its latest interim report when the call was cut.
+
+    Ignores interim _stats emitted after ``homekit.view_held`` (old traces where
+    hold-period silence fill kept flushing after the call ended)."""
+    held_at = next((e.ms for e in events if e.name == "homekit.view_held"), None)
     for suffix in ("_total", "_stats", ""):
         for e in reversed(events):
             if e.name == name + suffix:
+                if suffix == "_stats" and held_at is not None and e.ms > held_at:
+                    continue
                 return e.meta
     return {}
 
@@ -158,9 +164,23 @@ def video_quality(events: list[Event]) -> list:
     elapsed = seen["elapsed_ms"]
     repair = last(events, "rtp.video_repair_ms")
     lost, net = phone_loss(events, "video", sent.get("packets", 0))
+    panel_freeze = panel.get("freeze_ms", 0.0)
+    if sent and panel and panel_freeze > 0:
+        added_ms = max(0.0, sent["freeze_ms"] - panel_freeze)
+        freeze_checks = [
+            check("picture standing still (added here)", share(added_ms, elapsed), 1, 5, "% of the time",
+                  f"added {added_ms:.0f} ms on top of {panel_freeze:.0f} ms from panel/cloud; "
+                  f"total {sent['freeze_ms']:.0f} ms, {sent['freezes']:.0f} freezes"),
+            check("picture standing still (panel, cloud)", share(panel_freeze, panel["elapsed_ms"]), 1, 5,
+                  "% of the time", f"{panel.get('freezes', 0):.0f} freezes, {panel_freeze:.0f} ms"),
+        ]
+    else:
+        freeze_checks = [
+            check("picture standing still", share(seen["freeze_ms"], elapsed), 1, 5, "% of the time",
+                  f"{seen['freezes']:.0f} freezes, {seen['freeze_ms']:.0f} ms"),
+        ]
     checks = [
-        check("picture standing still", share(seen["freeze_ms"], elapsed), 1, 5, "% of the time",
-              f"{seen['freezes']:.0f} freezes, {seen['freeze_ms']:.0f} ms"),
+        *freeze_checks,
         check("longest gap between two frames", seen.get("interval_ms_max"), 300, 1000, "ms"),
         check("picture damaged by lost packets", share(repair.get("sum", 0), panel.get("elapsed_ms", 0)),
               2, 10, "% of the time", f"{repair.get('n', 0):.0f} times"),
@@ -274,11 +294,21 @@ def kind_of(events: list[Event]) -> str:
     return kind
 
 
-def view_kind(events: list[Event], view: int) -> str:
+def call_views(events: list[Event]) -> list[int]:
+    """Views that started or were handed over during this call."""
+    return sorted({e.view for e in events if e.name in ("homekit.start", "homekit.view_handed_over")})
+
+
+def view_kind(events: list[Event], view: int, starts: dict[int, dict[str, float]] | None = None) -> str:
     """A home hub relaying for a phone away from home asks for 60 ms packets."""
-    start = next((e.meta for e in events if e.view == view and e.name == "homekit.start"), {})
+    start = next((e.meta for e in events if e.view == view and e.name == "homekit.start"),
+                 (starts or {}).get(view, {}))
+    handed = any(e.view == view and e.name == "homekit.view_handed_over" for e in events)
+    if not start and handed:
+        return f"view {view}: handed over"
     where = "away (home hub)" if start.get("ptime_ms", 0) >= 40 else "at home"
-    return (f"view {view}: {where}, {start.get('width', 0):.0f}x{start.get('height', 0):.0f}"
+    tag = ", handed over" if handed else ""
+    return (f"view {view}: {where}{tag}, {start.get('width', 0):.0f}x{start.get('height', 0):.0f}"
             f"@{start.get('fps', 0):.0f}, {start.get('kbps', 0):.0f} kbit/s, {start.get('ptime_ms', 0):.0f} ms packets")
 
 
@@ -308,7 +338,7 @@ def print_ways(found: list[tuple[str, int, list[Event]]]) -> None:
 def quality(events: list[Event]) -> list[tuple[str, int, str, list]]:
     """(aspect, view, verdict, checks) for every view, or for the call without one."""
     out = []
-    for view in sorted({e.view for e in events if e.name == "homekit.start"}) or [0]:
+    for view in call_views(events) or [0]:
         mine = of_view(events, view)
         for title, judge in ASPECTS:
             checks = [c for c in judge(mine) if c]
@@ -338,7 +368,7 @@ def print_resources(events: list[Event]) -> None:
         print("  ffmpeg messages: " + ", ".join(patched))
 
 
-def summary(calls: dict[int, list[Event]]) -> None:
+def summary(calls: dict[int, list[Event]], starts: dict[int, dict[str, float]] | None = None) -> None:
     print(f"\n{'call':>4}  {'what':<20} {'view':<8} {'picture':>8} {'sound':>8} {'photo':>8}  "
           f"{'video':<11}{'hearing':<11}{'talking':<11}")
     for seq, events in calls.items():
@@ -348,7 +378,8 @@ def summary(calls: dict[int, list[Event]]) -> None:
         for title, view, verdict, _ in quality(events):
             verdicts[view][title] = verdict
         for view, v in verdicts.items():
-            where = "-" if not view else "away" if "away" in view_kind(events, view) else "home"
+            kind = view_kind(events, view, starts) if view else ""
+            where = ("-" if not view else "away" if "away" in kind else "home" if "at home" in kind else "handed")
             print(f"{seq:>4}  {kind_of(events):<20} {where:<8} "
                   f"{times.get((PATHS[0][0], view), '-'):>8} {times.get((PATHS[1][0], view), '-'):>8} {photo:>8}  "
                   + "".join(f"{v[title]:<11}" for title, _ in ASPECTS[:3]))
@@ -366,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as err:
         print(f"{args.trace}: {err.strerror}", file=sys.stderr)
         return 2
+    starts = {e.view: e.meta for e in events if e.name == "homekit.start"}
     calls: dict[int, list[Event]] = defaultdict(list)
     for e in events:
         if args.call is None or e.call == args.call:
@@ -377,8 +409,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for seq, mine in calls.items():
         print(f"\n{'═' * 78}\nCall {seq}: {kind_of(mine)}, {(mine[-1].ms - mine[0].ms) / 1000:.1f} s")
-        for view in sorted({e.view for e in mine if e.name == "homekit.start"}):
-            print("  " + view_kind(mine, view))
+        for view in call_views(mine):
+            print("  " + view_kind(mine, view, starts))
         if not args.no_timeline:
             print_timeline(mine)
         print_ways(ways(mine))
@@ -388,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n{'═' * 78}\nOutside the calls (connection, registration, Home tile)")
         print_timeline(idle)
     if calls:
-        summary(calls)
+        summary(calls, starts)
     return 0
 
 
